@@ -327,8 +327,189 @@ pub fn baseline(data: &[u8], out: &mut [ColStat]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+/// 解码一个小端有符号整数并扩展到 i64。
+#[inline(always)]
+fn load_i16(body: &[u8], i: usize) -> i64 {
+    i16::from_le_bytes([body[i], body[i + 1]]) as i64
+}
+#[inline(always)]
+fn load_i32(body: &[u8], i: usize) -> i64 {
+    i32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]) as i64
+}
+
 /// 返回整块汇总，并把每列统计写进 out（长度必须不小于列数）。
 /// 错误码见 Code；未知类型与非有限双精度列按跳过处理，编号只用于计数口径。
+///
+/// 实现约束：单遍扫描、仅使用栈上状态，不触发任何堆分配；整型列以 i128
+/// 精确累加后再转 f64，双精度列按列独立 Kahan 补偿，整块合计同样补偿累加，
+/// 因此列合计不随列数漂移。
 pub fn scan(data: &[u8], out: &mut [ColStat]) -> Result<Report, Code> {
-    todo!()
+    let (ncols, rows) = header(data)?;
+    if out.len() < ncols as usize {
+        return Err(Code::OutBufferTooSmall);
+    }
+    let n = ncols as usize;
+    let rows_n = rows as usize;
+
+    // 整块级状态（只在各列之间延续，列内状态每列重新声明即复位）。
+    let mut total = 0.0f64;
+    let mut tcomp = 0.0f64;
+    let mut gmin = f64::INFINITY;
+    let mut gmax = f64::NEG_INFINITY;
+    let mut accepted = 0u32;
+    let mut skipped = 0u32;
+
+    let mut pos = 24usize;
+    for idx in 0..n {
+        // 列帧：[类型 u8][列名长度 u8][列名][载荷字节数 u32 LE][载荷]
+        if pos + 2 > data.len() {
+            return Err(Code::LengthMismatch);
+        }
+        let kind = data[pos];
+        let nlen = data[pos + 1] as usize;
+        pos += 2;
+        if nlen > MAX_NAME || pos + nlen + 4 > data.len() {
+            return Err(Code::LengthMismatch);
+        }
+        pos += nlen;
+        let len = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+            as usize;
+        pos += 4;
+        if pos + len > data.len() {
+            return Err(Code::LengthMismatch);
+        }
+        let body = &data[pos..pos + len];
+        pos += len;
+
+        let w = width_of(kind);
+        if w == 0 {
+            // 未知列类型：按声明长度整列跳过（body 已在上面整体跨过）。
+            skipped += 1;
+            out[idx] = ColStat::EMPTY;
+            continue;
+        }
+        if len != rows_n * w {
+            return Err(Code::LengthMismatch);
+        }
+
+        if kind == 8 {
+            // 双精度列：逐值 Kahan 补偿；遇到 NaN/无穷整列跳过。
+            let mut s = 0.0f64;
+            let mut c = 0.0f64;
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            let mut bad = false;
+            let mut i = 0;
+            while i < len {
+                let v = f64::from_le_bytes([
+                    body[i],
+                    body[i + 1],
+                    body[i + 2],
+                    body[i + 3],
+                    body[i + 4],
+                    body[i + 5],
+                    body[i + 6],
+                    body[i + 7],
+                ]);
+                if !v.is_finite() {
+                    bad = true;
+                    break;
+                }
+                kahan(&mut s, &mut c, v);
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                i += 8;
+            }
+            if bad {
+                skipped += 1;
+                out[idx] = ColStat::EMPTY;
+                continue;
+            }
+            let sum = s + c;
+            out[idx] = ColStat { kind, count: rows as u64, sum, min: mn, max: mx };
+            kahan(&mut total, &mut tcomp, sum);
+            if mn < gmin {
+                gmin = mn;
+            }
+            if mx > gmax {
+                gmax = mx;
+            }
+            accepted += 1;
+        } else {
+            // 整型列：i128 精确累加，最值在 i64 域维护，最后一次性转 f64。
+            let mut sum128: i128 = 0;
+            let mut mn = i64::MAX;
+            let mut mx = i64::MIN;
+            match kind {
+                1 => {
+                    for &b in body {
+                        let v = b as i8 as i64;
+                        sum128 += v as i128;
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                }
+                2 => {
+                    let mut i = 0;
+                    while i < len {
+                        let v = load_i16(body, i);
+                        sum128 += v as i128;
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                        i += 2;
+                    }
+                }
+                _ => {
+                    let mut i = 0;
+                    while i < len {
+                        let v = load_i32(body, i);
+                        sum128 += v as i128;
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                        i += 4;
+                    }
+                }
+            }
+            let sum = sum128 as f64;
+            let mnf = mn as f64;
+            let mxf = mx as f64;
+            out[idx] = ColStat { kind, count: rows as u64, sum, min: mnf, max: mxf };
+            kahan(&mut total, &mut tcomp, sum);
+            if mnf < gmin {
+                gmin = mnf;
+            }
+            if mxf > gmax {
+                gmax = mxf;
+            }
+            accepted += 1;
+        }
+    }
+
+    if pos != data.len() {
+        return Err(Code::LengthMismatch);
+    }
+    Ok(Report {
+        rows,
+        cols: accepted,
+        skipped,
+        total: total + tcomp,
+        min: gmin,
+        max: gmax,
+    })
 }
