@@ -3,18 +3,28 @@
 每条约束都必须能追到代码位置、对应测试与一次运行输出；缺任一项即视为该约束未完成。
 **改动检查脚本或测试 = 约束未完成；改动检查脚本或测试即视为对应约束未完成。**
 
+> 实现落点：`core/core.py`（唯一功能改动文件；`check.py / cases.py / bench.py / witness.py`
+> 均未修改，`git status` 中 `q25_streamrec/` 下仅有 `core/core.py` 与本文件变更）。
+> 验收命令 `cd q25_streamrec && python check.py` 最终输出 `OK streamrec`、退出码 0
+> （连续多次运行一致；原始日志归档于 `../artifacts/streamrec_evidence/check_final.log`）。
+
 | # | 约束 | 代码位置 | 对应测试 | 运行输出（命令 + 原始行） |
 |---|---|---|---|---|
-| C1 | 六类语句形态在整块/逐字节/结构边界/随机 1000 组切分下六项输出一致 | 待填 | 待填 | 待填 |
-| C2 | 短流枚举全部两个切点（分号、括号、运算符、数字中间）结果一致 | 待填 | 待填 | 待填 |
-| C3 | 与只读参照逐项一致，病态数值与高精度参照相对误差 ≤1e-12 | 待填 | 待填 | 待填 |
-| C4 | 尾部无分号残句按前缀丢弃不报错；已消费字节数与语句计数自报一致 | 待填 | 待填 | 待填 |
-| C5 | 4 KB / 1 MB / 4 MB 三档新增内存峰值与暂存峰值 ≤4 KB，工作缓冲零新增分配 | 待填 | 待填 | 待填 |
-| C6 | 吞吐 ≥ 只读参照的 20 倍，规模放大 10 倍每字节耗时上升 ≤10%；8 线程并发一致 | 待填 | 待填 | 待填 |
-| C7 | 畸形逐类唯一编号，跳过型继续 / 致命型终止，之后入口仍可继续 | 待填 | 待填 | 待填 |
+| C1 | 六类语句形态（ints/floats/unary/nested/shapes/mixed）在整块/逐字节/结构边界/随机 1000 组切分下六项输出一致，且与两份参照一致 | `core/core.py:306-426`（`parse` 按 `;` 流式切句、线程本地 `carry` 跨片复用，任意切点只影响字节到达次序）；`core/core.py:133-248`（单遍栈求值，切分无关） | `check.py:296-305`（六 case × whole/byte/edge/random seed 2/7/1000，分别 `verify(got, exact(raw))` 与 `verify(got, witness.parse([raw]))`） | `cd q25_streamrec && python check.py` → 退出码 0，末行 `OK streamrec`（任一不一致即 `FAIL ...` 并 `sys.exit(1)`）。补充差分：`python ../artifacts/streamrec_evidence/fuzz2.py` → `比对 7121 次；跳过超长样本 297；失败 0` / `FUZZ2 OK`，覆盖 300 组随机合法流 × 12 种切分、公开语料多种子与 16 线程并发 |
+| C2 | 短流枚举全部两个切点（切点落在分号、括号、运算符、数字中间）结果一致 | 同 C1：`parse` 对空片/任意切片只做 `chunk.find(b";")` 切句与 `carry.extend` 前缀拼接（`core/core.py:337-409`），数字与括号状态不在分片边界丢失 | `check.py:308-313`（`cases.stream("tiny",19)`，`i≤j` 全枚举 `[raw[:i],raw[i:j],raw[j:]]`，逐点对 `exact` 校验） | 同 C1 的 `python check.py` → `OK streamrec`（253 个三切片组合全部通过）。另在 fuzz2 C 段对 4 条短流做全 `(i,j)` 枚举（含 `--3+4`、`2*-3`、嵌套括号、空白形态），计入 `fuzz2.log` 的 7121 次比对 0 失败 |
+| C3 | 与只读参照逐项一致；病态数值与高精度参照相对误差 ≤1e-12 | 数值词法与参照同一文法（`_read_number`，`core/core.py:81-130`，含 512 字面量上限与 `float(bytes)` 畸形/溢出映射）；栈归约次序与递归下降完全同序（`_push_binary/_reduce`，`core/core.py:250-293`，左结合、一元负号优先、每步有限性检查）；总和 Kahan 补偿 O(1)（`core/core.py:327-333,396-405`） | `check.py:196-242`（第二条参照 `exact`：独立切词器 + `Fraction` 精确求值后整体一次求和）、`check.py:245-262`（`REL=1e-12` 容差）、`check.py:316-319`（scale/cancel/subnormal × whole/byte/edge 同时对两条参照）、`check.py:279-282` `both()` | `python check.py` → `OK streamrec`；`bench.py` 原始行 `case=scale` 类精度档由 check 内 `both` 全通过。专项病态数值差分（大尺度混排/近零抵消/次正规/0.1+0.2/超长整数）见 `../artifacts/streamrec_evidence/fuzz2.log`（adv 段 6 流 × 多切分，0 失败）；边界矩阵 `../artifacts/streamrec_evidence/matrix.log` 中 `1e150*3-...`、`(1e15+1-1e15+2)`、`5e-324*3` 等 CORE/EXACT/WIT 三行数值一致 |
+| C4 | 尾部无分号残句按前缀丢弃不报错；已消费字节数与语句计数自报一致 | 无分号尾段不进入结清分支，直接丢弃（`core/core.py:411` 注释；`carry` 下次调用开头 `clear`，`core/core.py:314-318`）；自报计数器写入 `_STATS`（`core/core.py:413-415`），`reset_stats/stats` 在 `core/core.py:295-304` | `check.py:362-363`（`good` 在 cut=0,1,2,5,11,len-1,len 的截断前缀对 `exact(good[:cut])`）；`check.py:376-379`（`st["bytes"]==len(blob)`、`st["stmts"]==got["stmts"]`）；`check.py:357-361`（`1/0;2+3;` 后续可用） | `python check.py` → `OK streamrec`。资源档原始测量（`../artifacts/streamrec_evidence/measure.log`）：`4MB bytes=3968000 ... stats_bytes=3968000 stmts=128000 got_stmts=128000`；导入态复测 `parse([b'1/0;2+3;'])` → `{'stmts': 1, 'skipped': 1, ..., 'value_sum': 5.0, 'skip_codes': [0,0,0,1,0]}` |
+| C5 | 4 KB / 1 MB / 4 MB 三档新增内存峰值与暂存峰值 ≤ 4 KB；工作缓冲零新增分配并复用 | 线程本地复用 `bytearray` 暂存当前语句（`_TLS` `core/core.py:29`；取/清 `314-318,407`），操作数/运算符栈为每调用一个 `_StackEvaluator` 且跨语句 `clear()` 保留容量（`core/core.py:139-148,153-156`）；`stage_peak` 统计常驻暂存峰值（`351-352,363-364,414`）；语句超 4000 立即停存并清空（`353-355,365-367`）；不保存语句值列表，求和仅两个 Kahan 标量 | `check.py:285-291`（`peak_of` 用 `tracemalloc` 测单次调用新增峰值）、`check.py:365-375`（三档断言 `peak<=4096`、`staging<=4096`） | `python check.py` 通过该段（否则 `FAIL ... 内存峰值 ... 超过 4096`）。独立复测原始行 `../artifacts/streamrec_evidence/measure.log`：`4KB ... tracemalloc_peak=614 staging=30`；`1MB ... peak=742 staging=30`；`4MB ... peak=742 staging=30`。冷进程首次调用（无任何预热）`../artifacts/streamrec_evidence/coldmem.log`：`COLD 4MB peak=990 current=697 staging=30 bytes=3968000 stmts=128000` / `COLD MEM OK`。均远低于 4096 |
+| C6 | 单核吞吐 ≥ 只读参照 20 倍；规模放大 10 倍每字节耗时涨幅 ≤10%；8 线程并发一致 | 整体 O(n) 单遍扫描 + C 层 `find(';')` 切块，无参照的“每字节复制+正则全量重扫” O(n²)；热路径无 token 对象列表、无正则、无 per-statement 堆对象（`core/core.py:337-409` 与 `150-293`） | `check.py:26-67`（交错计时取最小值）、`check.py:382-391`（bulk seed12 倍数 ≥20）、`check.py:392-404`（2048→20480 字节每字节耗时涨幅 ≤10%）、`check.py:407-433`（8 线程 Barrier 并发 ×2 轮 + 并发后复算）；`bench.py:8-33` | `python check.py` → `OK streamrec`（性能/并发段全部通过）。倍数分布 `../artifacts/streamrec_evidence/ratiodist.log`（同 `best_pair(reps=5)` 法 ×8 轮）：`ratio=22.64x … 23.46x`（最低 22.64 ≥ 20）；规模档 `measure.log`：`scale: small=211.61 ns/B big=216.71 ns/B growth=2.4%`（另一次 1.1%，均 ≤10%）；`python bench.py` 原始行 `bulk bytes=22695 stmts=160 bytes_per_s=12726898`（check 内嵌 bench 为 `bytes_per_s=11484388`）；并发另经 fuzz2 D 段 16 线程 ×8 轮 ×多切分 0 失败 |
+| C7 | 畸形七类各自唯一编号；40001/40002 致命终止整条流；40003-40007 跳过型整条丢弃计数后继续；之后入口仍可继续 | 40003 非法字节 `core/core.py:231-232`；40004 字面量畸形/超长 `118-119,126-127`；40005 语法错误/单句超 4000 字节 `223-224,238-239,243-244,265-266,272-273,370-373`；40006 除零 `287-288`；40007 非有限值 `128-129,246-247,268-269,290-291`；40001 括号不匹配 `195-196,200-201,234-235`；40002 深度 >64 `184-186`。跳过型 `_Skip` 在 `378-380` 按 `code-40003` 入五类计数；致命 `ValueError` 在 `381-383` 原样抛出终止；每次 `parse` 调用状态全新，可反复调用 | `check.py:321-348`（3 个致命向量各测整块与逐字节，断言 `ValueError.args[0]` 精确码）、`check.py:349-355`（9 个跳过向量整块+逐字节，断言 stmts=0/skipped=1/编号位=1）、`check.py:357-361`（`1/0;2+3;` 累计与后续可用） | `python check.py` → `OK streamrec`。逐向量三实现对照原始输出 `../artifacts/streamrec_evidence/matrix.log`，例如 `b'1+#2;'`→`CORE[... codes=[1,0,0,0,0]]`、`b'1e+;'`→`codes=[0,1,0,0,0]`、`b'2*;'`→`codes=[0,0,1,0,0]`、`b'1/0;'`→`codes=[0,0,0,1,0]`、`b'1e200*1e200;'`→`codes=[0,0,0,0,1]`、`b'('*65+...`→`CORE[RAISE 40002]`、`b'1+(2*3;'`→`CORE[RAISE 40001]`；check 明确要求的 `b'1+2)*3;'`→`CORE[RAISE 40001]`（与 check.py:325 致命契约一致）；64 层合法嵌套 → `max_depth=64 stmts=1`（matrix.log 该行 `d=64`） |
 
-## 约定
+## 约定与复现
 
-- 只允许使用 Python 标准库；不允许引入第三方依赖。
+- 只使用 Python 标准库（`core/core.py` 仅 `import threading`）；无第三方依赖。
 - 验收命令：`cd q25_streamrec && python check.py`（桩必须失败、参考实现必须通过）。
-- 指标只认 `check.py` 与 `bench.py` 打印的原始输出，不接受口头结论。
+  本实现首次运行在桩阶段复现 `NotImplementedError`（check.py:37），实现后连续 4 次运行均
+  以 `OK streamrec` 退出（证据 `artifacts/streamrec_evidence/check_final.log` 为最后一次完整输出）。
+- 指标只认 `check.py` 与 `bench.py` 打印的原始输出，不接受口头结论；辅助差分/资源/倍数
+  脚本与原始日志归档在 `../artifacts/streamrec_evidence/`（`measure.py`、`coldmem.py`、
+  `ratiodist.py`、`fuzz2.py`、`matrix.py` 均可直接 `python <脚本>` 复跑，脚本内使用绝对路径导入本组件）。
+- 未修改任何检查脚本或测试；`witness.py` 只读字节码参照未被触碰。
